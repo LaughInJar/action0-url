@@ -6,7 +6,22 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## Unreleased
 
-Nothing yet.
+### Changed
+
+- Copying and rendering are faster, with the same results. An API client
+  copies and renders a URL for every request, which made these the
+  costliest steps of building one:
+  - `Params.copy()` (and with it `Url.copy()`, `url / "segment"` and every
+    other operation that returns a new `Url`) no longer goes through the
+    constructor.
+  - `Params.as_str()` writes names and values that consist of unreserved
+    characters as they are instead of handing each one to the encoder.
+  - `Params.add()` with a plain `str` name and value skips the coercion.
+  - The encoded form of a hostname is remembered (for the 256 most
+    recently used hostnames).
+- `Params.copy()` no longer calls the constructor of a subclass; like
+  `Url.copy()` it copies the attributes instead. A subclass whose
+  constructor takes other arguments can be copied now.
 
 ## 0.2.1 — 2026-11-26
 

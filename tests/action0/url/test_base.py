@@ -1,11 +1,16 @@
 import copy
+import os
 import pickle
+import sys
 import unittest
+from collections.abc import Callable
+from types import FrameType
 from typing import Any
 from typing import cast
 from urllib.parse import ParseResult
 from urllib.parse import urljoin
 
+import action0.url
 from action0.url import Params
 from action0.url import Url
 
@@ -928,6 +933,52 @@ class UrlEncodingTestCase(unittest.TestCase):
         UTF-8 become the replacement character.
         """
         self.assertEqual(Url("https://example.com/a%FFb").path, "/a\ufffdb")
+
+
+class UrlHostnameRenderingTestCase(unittest.TestCase):
+    """
+    tests that the encoded form of a hostname, which is remembered per
+    hostname, is the right one for every URL that has the host
+    """
+
+    def test_same_host_renders_the_same_every_time(self) -> None:
+        """
+        Test repeated rendering, of one URL and of another one with the
+        same host.
+        """
+        url = Url("https://bücher.example/a")
+        self.assertEqual(url.as_str(), "https://xn--bcher-kva.example/a")
+        self.assertEqual(url.as_str(), "https://xn--bcher-kva.example/a")
+        self.assertEqual(
+            Url("http://bücher.example:8080/b").as_str(), "http://xn--bcher-kva.example:8080/b"
+        )
+
+    def test_hosts_are_not_mixed_up(self) -> None:
+        """
+        Test that different hostnames — also ones that differ only in
+        case or by a character that is encoded — keep their own form.
+        """
+        for hostname, rendered in (
+            ("example.com", "example.com"),
+            ("api.example.com", "api.example.com"),
+            ("::1", "[::1]"),
+            ("fe80::1%eth0", "[fe80::1%25eth0]"),
+            ("example.com", "example.com"),
+        ):
+            with self.subTest(hostname=hostname):
+                url = Url("https://placeholder/")
+                url.hostname = hostname
+                self.assertEqual(url.as_str(), f"https://{rendered}/")
+
+    def test_a_changed_hostname_is_rendered(self) -> None:
+        """
+        Test that assigning another hostname to a URL that was already
+        rendered shows in the next rendering.
+        """
+        url = Url("https://one.example/")
+        self.assertEqual(url.as_str(), "https://one.example/")
+        url.hostname = "two.example"
+        self.assertEqual(url.as_str(), "https://two.example/")
 
 
 class UrlNormalizeTestCase(unittest.TestCase):
@@ -2412,3 +2463,87 @@ class UrlRequestTargetTestCase(unittest.TestCase):
         endpoint = Endpoint("users")
         self.assertEqual(endpoint.request_target, "/users?v=2")
         self.assertEqual(endpoint.raw_authority, "api.example.com")
+
+
+_PACKAGE = os.path.dirname(os.path.abspath(action0.url.__file__)) + os.sep
+"""Where the package under test lives (this test module has a path that
+looks much the same)."""
+
+
+def calls_inside_the_package(run: Callable[[], object]) -> int:
+    """
+    Count the Python function calls ``run`` makes inside ``action0.url``.
+
+    :param run: what to count (called once beforehand, to warm up)
+    :return: the number of calls
+    """
+    calls = 0
+
+    def profiler(frame: FrameType, event: str, arg: Any) -> None:
+        nonlocal calls
+        # list, dict and set comprehensions are functions of their own up
+        # to Python 3.11 and inlined after: left out, for equal counts
+        if (
+            event == "call"
+            and frame.f_code.co_filename.startswith(_PACKAGE)
+            and not frame.f_code.co_name.endswith("comp>")
+        ):
+            calls += 1
+
+    run()
+    previous = sys.getprofile()
+    sys.setprofile(profiler)
+    try:
+        run()
+    finally:
+        sys.setprofile(previous)
+    return calls
+
+
+class UrlCostTestCase(unittest.TestCase):
+    """
+    tests that what an API client does with a URL for every request —
+    copy it, add parameters, render it — stays cheap: a limit on the
+    Python function calls each step makes.
+
+    Time cannot be limited in a test (it fails on a busy machine); the
+    number of calls is the same everywhere, and it rises when a copy
+    goes through a constructor again or every name and value is handed
+    to the encoder. A change that needs more calls is a decision to take
+    with a measurement in hand — then raise the limit here.
+    """
+
+    def setUp(self) -> None:
+        self.url = Url("https://api.example.com/v1/search")
+        self.url.query.add("delay_ms", "0")
+        self.url.query.add("size", "small")
+
+    def test_the_counting_counts(self) -> None:
+        """
+        Test that the counter sees the package at all.
+        """
+        self.assertGreater(calls_inside_the_package(lambda: Url("https://example.com/")), 0)
+
+    def test_copy(self) -> None:
+        """
+        Test a copy: the URL's own ``copy()`` and one for each of its
+        two ``Params``.
+        """
+        url = self.url
+        self.assertLessEqual(calls_inside_the_package(lambda: url.copy()), 3)
+
+    def test_adding_a_parameter(self) -> None:
+        """
+        Test adding a text value to the query.
+        """
+        query = self.url.query
+        self.assertLessEqual(calls_inside_the_package(lambda: query.add("page", "2")), 2)
+
+    def test_rendering(self) -> None:
+        """
+        Test rendering a URL with two plain query parameters: 8 calls
+        when the limit was set, none of them into the encoder.
+        """
+        url = self.url
+        self.assertEqual(url.as_str(), "https://api.example.com/v1/search?delay_ms=0&size=small")
+        self.assertLessEqual(calls_inside_the_package(lambda: url.as_str()), 8)
