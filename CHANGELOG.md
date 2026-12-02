@@ -6,6 +6,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## Unreleased
 
+Nothing yet.
+
+## 0.2.2 — 2026-12-02
+
 ### Changed
 
 - Copying and rendering are faster, with the same results. An API client
