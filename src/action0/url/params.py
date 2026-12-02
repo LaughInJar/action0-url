@@ -8,7 +8,7 @@ from typing import Self
 from typing import cast
 from urllib.parse import parse_qsl
 from urllib.parse import quote
-from urllib.parse import urlencode
+from urllib.parse import quote_plus
 
 ParamValue = str | int | float | bool
 """A single parameter value; non-strings are coerced to strings on the way in
@@ -28,6 +28,13 @@ string, a mapping, or an iterable of name/value(s) tuples."""
 # quote()'s always-safe unreserved characters): RFC 3986 pchar minus "&", ";"
 # and "=", which delimit the pairs, and "/", which would start a path segment
 _PLAIN_SAFE = ":@!$'()*+,"
+
+# text that consists of unreserved characters only (RFC 3986, section 2.3):
+# no kind of percent-encoding changes it. Most parameter names and many
+# values are like that — asking this first saves the encoding call, which
+# converts the text to bytes and back even when there is nothing to encode,
+# and that for every name and value of every URL that is rendered
+_UNRESERVED = re.compile(r"[A-Za-z0-9_.~-]*")
 
 # characters a parameter string that is kept as it was written may contain
 # raw: everything that is legal inside a query ("&" separated), respectively
@@ -112,6 +119,40 @@ def _coerce_values(value_s: object) -> list[str]:
         # raises the TypeError naming the offending type
         return [_coerce_value(value_s)]
     return [_coerce_value(value_) for value_ in value_s]
+
+
+def _plain_quote(text: str) -> str:
+    """
+    Percent-encode a name or value without form encoding: a space becomes
+    "%20", a "+" stays a "+".
+
+    :param text: the decoded text
+    :return: the encoded text
+    """
+    return quote(text, safe=_PLAIN_SAFE)
+
+
+def _encoded(pairs: Iterable[tuple[str, str]], form_encoding: bool) -> str:
+    """
+    Render pairs as a parameter string joined with "&" — what
+    :py:func:`urllib.parse.urlencode` produces for them (a test compares
+    the two), without calling the encoder for text that needs no
+    encoding. Rendering runs once for every URL that is sent, which is
+    what makes the shortcut worth having.
+
+    :param pairs: the names and values, decoded
+    :param form_encoding: whether a space is written as "+"
+    :return: the encoded pairs, joined with "&"
+    """
+    encode = quote_plus if form_encoding else _plain_quote
+    unreserved = _UNRESERVED.fullmatch
+    return "&".join(
+        [
+            f"{key if unreserved(key) else encode(key)}"
+            f"={value if unreserved(value) else encode(value)}"
+            for key, value in pairs
+        ]
+    )
 
 
 def _names_and_values(params: object) -> Iterator[tuple[str, list[str]]]:
@@ -369,6 +410,15 @@ class Params(MutableMapping[str, str]):
         :raises TypeError: if the name is not a string or a value is not a
                            str, int, float or bool
         """
+        if type(key) is str and type(value) is str:
+            # The common case, one name and one text value: nothing to
+            # coerce and nothing that could be refused. Taken directly,
+            # because the general path below costs several type checks
+            # per call — and this runs for every parameter of every
+            # request a client builds.
+            self._pairs.append((key, value))
+            self._changed()
+            return
         key = _coerce_key(key)
         values = _coerce_values(value)
         if values:
@@ -531,12 +581,22 @@ class Params(MutableMapping[str, str]):
         An independent copy with the same pairs, separator and form
         encoding; it renders exactly like this instance.
 
+        The copy is made without calling the constructor, so it also
+        works for subclasses with a different constructor; attributes a
+        subclass adds are copied (shallowly) as well.
+
         :return: a new instance of the same class
         """
-        copied = type(self)(separator=self.separator, form_encoding=self.form_encoding)
+        # Not through the constructor: it validates its arguments and
+        # works out what kind of input it was given, none of which a
+        # copy needs — and a Url copies two Params every time it is
+        # copied, which a client does for every request.
+        cls = type(self)
+        copied = cls.__new__(cls)
+        copied.__dict__.update(self.__dict__)
         copied._pairs = list(self._pairs)
-        copied._raw = self._raw
-        copied._raw_settings = self._raw_settings
+        # the index is rebuilt on demand rather than shared
+        copied._index = None
         return copied
 
     def __copy__(self) -> Self:
@@ -588,14 +648,11 @@ class Params(MutableMapping[str, str]):
 
         pairs = sorted(self._pairs, key=_pair_key) if sort else self._pairs
 
-        if self.form_encoding:
-            param_str = urlencode(pairs)
-        else:
-            # plain percent-encoding: a space becomes "%20", a "+" stays a "+"
-            param_str = urlencode(pairs, safe=_PLAIN_SAFE, quote_via=quote)
+        param_str = _encoded(pairs, self.form_encoding)
 
-        # urlencode always joins with "&"; a literal separator inside a value is
-        # percent-encoded by then, so a plain replace cannot corrupt values
+        # the pairs are always joined with "&"; a literal separator inside a
+        # value is percent-encoded by then, so a plain replace cannot corrupt
+        # values
         if self.separator != "&":
             param_str = param_str.replace("&", self.separator)
 

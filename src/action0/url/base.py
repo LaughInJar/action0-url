@@ -1,5 +1,6 @@
 import copy
 import enum
+import functools
 import ipaddress
 import re
 import string
@@ -260,12 +261,19 @@ def _split_authority(authority: str) -> tuple[str, int | None]:
     return host_part, int(port_part) if port_part else None
 
 
+@functools.lru_cache(maxsize=256)
 def _encode_hostname(hostname: str) -> str:
     """
     The representation of a (validated) hostname inside a URL: an IPv6
     literal is put in brackets, a hostname with non-ASCII characters is
     IDNA-encoded (punycode) and the few characters that are allowed in the
     attribute but not raw in a URL are percent-encoded.
+
+    The result is remembered per hostname: a program renders URLs for the
+    same few hosts over and over (an API client for one host, with every
+    request), and the encoding is a pure function of the name. The cache
+    is bounded, so a program that sees very many hosts just loses the
+    shortcut for the least recently used ones.
 
     :param hostname: the hostname as it is stored
     :return: the ASCII representation of the hostname

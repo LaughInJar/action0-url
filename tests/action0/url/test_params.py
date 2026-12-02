@@ -10,6 +10,8 @@ from collections.abc import MutableMapping
 from typing import Any
 from typing import Literal
 from typing import cast
+from urllib.parse import quote
+from urllib.parse import urlencode
 
 from action0.url import Params
 
@@ -220,6 +222,34 @@ class ParamsAddTestCase(unittest.TestCase):
         params.add("foo", ["baz", "abc"])
         self.assertEqual(params.as_dict(), {"foo": ["bar", "baz", "abc"]})
 
+    def test_add_text_counts_as_a_change(self) -> None:
+        """
+        Test that adding a plain text value (which takes a shortcut past
+        the coercion) is a change like any other: the string the
+        parameters were parsed from is given up and lookups see the new
+        pair.
+        """
+        params = Params("flag&a=1")
+        self.assertNotIn("b", params)
+        params.add("b", "x y")
+        self.assertEqual(params.as_str(), "flag=&a=1&b=x+y")
+        self.assertEqual(params["b"], "x y")
+
+    def test_add_stores_plain_strings(self) -> None:
+        """
+        Test that the shortcut for text is taken for plain strings only:
+        a member of a string enum is still stored as its plain value.
+        """
+
+        class Color(str, enum.Enum):
+            RED = "red"
+
+        params = Params()
+        params.add(Color.RED, Color.RED)
+        params.add("plain", "text")
+        self.assertEqual([(type(k), type(v)) for k, v in params._pairs], [(str, str)] * 2)
+        self.assertEqual(params.as_str(), "red=red&plain=text")
+
 
 class ParamsSetTestCase(unittest.TestCase):
     """
@@ -347,6 +377,34 @@ class ParamsAsStrTestCase(unittest.TestCase):
         """
         params = Params({"a b": "c d", "x": "1&2"})
         self.assertEqual(params.as_str(), "a+b=c+d&x=1%262")
+
+    def test_rendering_matches_urlencode(self) -> None:
+        """
+        Test that the pairs are rendered exactly as
+        :py:func:`urllib.parse.urlencode` renders them — the reference
+        the module's own, faster rendering has to agree with: for every
+        ASCII character as a name and as a value, on its own and inside
+        other text, for text from beyond ASCII, with and without form
+        encoding.
+        """
+        texts = [chr(code) for code in range(128)]
+        texts += [f"a{chr(code)}b" for code in range(128)]
+        texts += ["", "plain", "Az09_.~-", "a b+c", "ä", "日本語", "100%", "a=b&c;d", "\U0001f600"]
+        pairs = [(text, "v") for text in texts] + [("k", text) for text in texts]
+
+        self.assertEqual(Params(pairs).as_str(), urlencode(pairs))
+        self.assertEqual(
+            Params(pairs, form_encoding=False).as_str(),
+            urlencode(pairs, safe=":@!$'()*+,", quote_via=quote),
+        )
+
+    def test_unreserved_text_is_rendered_as_it_is(self) -> None:
+        """
+        Test the shortcut itself: names and values made of unreserved
+        characters are written unchanged, next to ones that are encoded.
+        """
+        params = Params([("page_size", "50"), ("sort", "price-asc"), ("q", "a b"), ("x.y~z", "")])
+        self.assertEqual(params.as_str(), "page_size=50&sort=price-asc&q=a+b&x.y~z=")
 
     def test_sort(self) -> None:
         """
@@ -1192,6 +1250,49 @@ class ParamsCopyTestCase(unittest.TestCase):
             pass
 
         self.assertIsInstance(MyParams("a=1").copy(), MyParams)
+
+    def test_copy_does_not_call_the_constructor(self) -> None:
+        """
+        Test that a subclass with a constructor of its own can be copied,
+        and that the attributes it adds come along.
+        """
+
+        class Signed(Params):
+            def __init__(self, key: str, params: str) -> None:
+                super().__init__(params)
+                self.key = key
+
+        copied = Signed("secret", "a=1").copy()
+        self.assertIsInstance(copied, Signed)
+        self.assertEqual(copied.key, "secret")
+        self.assertEqual(copied.as_str(), "a=1")
+
+    def test_copy_keeps_the_string_it_was_parsed_from(self) -> None:
+        """
+        Test that a copy of unmodified parameters renders as they were
+        written, like the original — until the copy is changed.
+        """
+        params = Params("flag&q=a%20b&&x=1")
+        copied = params.copy()
+        self.assertEqual(copied.as_str(), "flag&q=a%20b&&x=1")
+        copied.add("y", "2")
+        self.assertEqual(copied.as_str(), "flag=&q=a+b&x=1&y=2")
+        self.assertEqual(params.as_str(), "flag&q=a%20b&&x=1")
+
+    def test_copy_has_its_own_lookups(self) -> None:
+        """
+        Test that the mapping view of a copy follows the copy's own
+        pairs, also when the original had already been looked up in.
+        """
+        params = Params("a=1")
+        self.assertEqual(params["a"], "1")
+        copied = params.copy()
+        copied.set("a", "2")
+        copied.add("b", "3")
+        self.assertEqual(copied["a"], "2")
+        self.assertIn("b", copied)
+        self.assertEqual(params["a"], "1")
+        self.assertNotIn("b", params)
 
 
 class ParamsMappingConsistencyTestCase(unittest.TestCase):
