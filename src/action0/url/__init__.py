@@ -1,6 +1,6 @@
 from .base import Url
 from .params import Params
 
-__version__: str = "0.2.1"
+__version__: str = "0.2.2"
 
 __all__ = ["Url", "Params"]
